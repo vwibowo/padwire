@@ -41,15 +41,21 @@ import java.net.SocketTimeoutException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 public final class MainActivity extends Activity {
     private static final int DEFAULT_PORT = 5901;
     private static final int STREAM_MAGIC = 0x44573331; // "DW31"
     private static final int PACKET_CONFIGURATION = 1;
     private static final int PACKET_FRAME = 2;
+    private static final int PACKET_AUDIO = 3;
     private static final int FLAG_KEY_FRAME = 1;
     private static final int MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
     private static final byte[] UNSUPPORTED_RATE_FEEDBACK = {
@@ -57,7 +63,10 @@ public final class MainActivity extends Activity {
     }; // "PWR1", unsupported decoder rate.
 
     private SurfaceView surfaceView;
+    private TabletTouch tabletTouch;
     private LinearLayout controlPanel;
+    private Button controlHandle;
+    private Button audioButton;
     private FrameLayout waitingPanel;
     private TextView waitingTitle;
     private TextView waitingMessage;
@@ -71,6 +80,8 @@ public final class MainActivity extends Activity {
     private Receiver receiver;
     private String pendingStopMessage;
     private boolean userPaused;
+    private boolean tabletAudioMuted;
+    private String usbToken;
     private int currentFrameRate;
     private int retryDelayMs = 500;
     private final Handler reconnectHandler = new Handler(Looper.getMainLooper());
@@ -85,6 +96,7 @@ public final class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         wifiLink = new WifiLink(this);
+        usbToken = getIntent().getStringExtra("padwire_usb_token");
         preferUSB = getIntent().getBooleanExtra("padwire_auto_connect", false);
         buildInterface();
         wifiLink.startDiscovery(() -> {
@@ -97,6 +109,7 @@ public final class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        usbToken = intent.getStringExtra("padwire_usb_token");
         if (intent.getBooleanExtra("padwire_auto_connect", false)) {
             userPaused = false;
             preferUSB = true;
@@ -121,6 +134,10 @@ public final class MainActivity extends Activity {
         surfaceView.setZOrderOnTop(false);
         surfaceView.getHolder().setFormat(PixelFormat.OPAQUE);
         surfaceView.setClickable(true);
+        tabletTouch = new TabletTouch(surfaceView, (type, payload) -> {
+            Receiver current = receiver;
+            if (current != null) current.sendControl(type, payload);
+        });
         surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
             public void surfaceCreated(SurfaceHolder holder) {
@@ -270,6 +287,18 @@ public final class MainActivity extends Activity {
         connectButton.setOnClickListener(view -> toggleConnection());
         controlPanel.addView(connectButton);
 
+        audioButton = new Button(this);
+        audioButton.setAllCaps(false);
+        audioButton.setText("Mute audio");
+        audioButton.setMinHeight(dp(48));
+        audioButton.setOnClickListener(view -> {
+            tabletAudioMuted = !tabletAudioMuted;
+            audioButton.setText(tabletAudioMuted ? "Unmute audio" : "Mute audio");
+            Receiver current = receiver;
+            if (current != null) current.setAudioMuted(tabletAudioMuted);
+        });
+        controlPanel.addView(audioButton);
+
         FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -278,12 +307,17 @@ public final class MainActivity extends Activity {
         panelParams.setMargins(dp(20), dp(18), dp(20), 0);
         root.addView(controlPanel, panelParams);
 
-        surfaceView.setOnClickListener(view -> {
-            if (waitingPanel.getVisibility() != View.VISIBLE) {
-                controlPanel.setVisibility(controlPanel.getVisibility() == View.VISIBLE
-                        ? View.INVISIBLE : View.VISIBLE);
-            }
-        });
+        controlHandle = new Button(this);
+        controlHandle.setText("⋮");
+        controlHandle.setContentDescription("PadWire controls");
+        controlHandle.setAllCaps(false);
+        controlHandle.setVisibility(View.INVISIBLE);
+        controlHandle.setOnClickListener(view -> controlPanel.setVisibility(
+                controlPanel.getVisibility() == View.VISIBLE ? View.INVISIBLE : View.VISIBLE));
+        FrameLayout.LayoutParams handleParams = new FrameLayout.LayoutParams(
+                dp(48), dp(48), Gravity.TOP | Gravity.START);
+        handleParams.setMargins(dp(12), dp(18), 0, 0);
+        root.addView(controlHandle, handleParams);
 
         setContentView(root);
     }
@@ -319,7 +353,7 @@ public final class MainActivity extends Activity {
         pendingStopMessage = null;
         receiver = new Receiver(useWifi
                 ? new Endpoint(pairing)
-                : new Endpoint("127.0.0.1", DEFAULT_PORT), surface);
+                : new Endpoint("127.0.0.1", DEFAULT_PORT), surface, usbToken);
         receiver.start();
     }
 
@@ -328,6 +362,7 @@ public final class MainActivity extends Activity {
         waitingMessage.setText(message);
         waitingPanel.setVisibility(View.VISIBLE);
         controlPanel.setVisibility(View.INVISIBLE);
+        controlHandle.setVisibility(View.INVISIBLE);
         updateWifiButton();
     }
 
@@ -496,12 +531,14 @@ public final class MainActivity extends Activity {
         }
         retryDelayMs = 500;
         currentFrameRate = configuration.framesPerSecond;
+        tabletTouch.setVideoSize(configuration.width, configuration.height);
         requestDisplayFrameRate(currentFrameRate);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         statusText.setText(configuration.width + "×" + configuration.height
                 + " · " + configuration.framesPerSecond + " fps");
         waitingPanel.setVisibility(View.INVISIBLE);
         controlPanel.setVisibility(View.VISIBLE);
+        controlHandle.setVisibility(View.VISIBLE);
         controlPanel.postDelayed(() -> {
             if (receiver == source && waitingPanel.getVisibility() != View.VISIBLE) {
                 controlPanel.setVisibility(View.INVISIBLE);
@@ -520,6 +557,8 @@ public final class MainActivity extends Activity {
             return;
         }
         receiver = null;
+        tabletTouch.reset();
+        tabletTouch.setVideoSize(0, 0);
         if (!source.activeWifi) preferUSB = false;
         currentFrameRate = 0;
         requestDisplayFrameRate(0);
@@ -596,14 +635,19 @@ public final class MainActivity extends Activity {
     private final class Receiver extends Thread {
         private final Endpoint endpoint;
         private final Surface surface;
+        private final String usbTokenHex;
         private final AtomicBoolean running = new AtomicBoolean(true);
+        private final ArrayBlockingQueue<byte[]> outgoing = new ArrayBlockingQueue<>(32);
         private volatile Socket socket;
         private volatile boolean activeWifi;
+        private volatile Thread writer;
+        private volatile TabletAudio audio;
 
-        Receiver(Endpoint endpoint, Surface surface) {
+        Receiver(Endpoint endpoint, Surface surface, String usbTokenHex) {
             super("DeskWeaveH264Receiver");
             this.endpoint = endpoint;
             this.surface = surface;
+            this.usbTokenHex = usbTokenHex;
         }
 
         @Override
@@ -616,6 +660,12 @@ public final class MainActivity extends Activity {
                 activeSocket.setTcpNoDelay(true);
                 activeSocket.setReceiveBufferSize(4 * 1024 * 1024);
                 activeSocket.setSoTimeout(20);
+                startWriter(activeSocket);
+                sendControl(0, new byte[0]);
+                sendControl(4, new byte[]{(byte) (tabletAudioMuted ? 0 : 1)});
+                TabletAudio playback = new TabletAudio(tabletAudioMuted);
+                audio = playback;
+                playback.start();
 
                 runOnUiThread(() -> onConnected(this));
 
@@ -681,6 +731,11 @@ public final class MainActivity extends Activity {
                             continue;
                         }
 
+                        if (packetType == PACKET_AUDIO) {
+                            playback.offer(payload);
+                            continue;
+                        }
+
                         if (packetType != PACKET_FRAME || !decoder.isConfigured()) {
                             continue;
                         }
@@ -732,6 +787,9 @@ public final class MainActivity extends Activity {
                 }
             } finally {
                 try {
+                    if (audio != null) audio.close();
+                    Thread outputWriter = writer;
+                    if (outputWriter != null) outputWriter.interrupt();
                     decoder.release();
                 } finally {
                     socket = null;
@@ -745,31 +803,90 @@ public final class MainActivity extends Activity {
             if (endpoint.wifi) {
                 // ADB reverse exposes this loopback port only while the USB
                 // cable is connected. Prefer it before opening Wi-Fi TLS.
-                Socket usb = new Socket();
-                try {
-                    usb.connect(new InetSocketAddress("127.0.0.1", DEFAULT_PORT), 300);
-                    activeWifi = false;
-                    return usb;
-                } catch (IOException unavailable) {
-                    usb.close();
+                if (usbTokenHex != null) {
+                    Socket usb = new Socket();
+                    try {
+                        usb.connect(new InetSocketAddress("127.0.0.1", DEFAULT_PORT), 300);
+                        authenticateUSB(usb);
+                        activeWifi = false;
+                        return usb;
+                    } catch (Exception unavailable) {
+                        usb.close();
+                    }
                 }
                 activeWifi = true;
                 return wifiLink.connectVideo(endpoint.pairing);
             }
             Socket usb = new Socket();
-            usb.connect(new InetSocketAddress(endpoint.host, endpoint.port), 5000);
-            activeWifi = false;
-            return usb;
+            try {
+                usb.connect(new InetSocketAddress(endpoint.host, endpoint.port), 5000);
+                authenticateUSB(usb);
+                activeWifi = false;
+                return usb;
+            } catch (Exception error) {
+                usb.close();
+                throw error;
+            }
+        }
+
+        private void authenticateUSB(Socket usb) throws Exception {
+            if (usbTokenHex == null || !usbTokenHex.matches("[0-9a-fA-F]{64}")) {
+                throw new IOException("Open PadWire from the Mac to authorize USB input.");
+            }
+            byte[] secret = new byte[32];
+            for (int i = 0; i < secret.length; i++) {
+                secret[i] = (byte) Integer.parseInt(usbTokenHex.substring(i * 2, i * 2 + 2), 16);
+            }
+            usb.setSoTimeout(5000);
+            byte[] challenge = new byte[32];
+            new DataInputStream(usb.getInputStream()).readFully(challenge);
+            Mac hmac = Mac.getInstance("HmacSHA256");
+            hmac.init(new SecretKeySpec(secret, "HmacSHA256"));
+            hmac.update("PadWire USB 0.5".getBytes(StandardCharsets.UTF_8));
+            hmac.update(challenge);
+            usb.getOutputStream().write(hmac.doFinal());
+            usb.getOutputStream().flush();
+        }
+
+        private void startWriter(Socket activeSocket) throws IOException {
+            OutputStream output = activeSocket.getOutputStream();
+            Thread thread = new Thread(() -> {
+                try {
+                    while (running.get()) {
+                        byte[] packet = outgoing.take();
+                        output.write(packet);
+                        output.flush();
+                    }
+                } catch (InterruptedException ignored) {
+                    // Receiver closed.
+                } catch (IOException error) {
+                    if (running.get()) Log.w("PadWire", "Input channel ended", error);
+                }
+            }, "PadWireInputSender");
+            writer = thread;
+            thread.start();
+        }
+
+        void sendControl(int type, byte[] payload) {
+            if (!running.get() || payload.length > 256) return;
+            ByteBuffer packet = ByteBuffer.allocate(8 + payload.length);
+            packet.put(new byte[]{0x50, 0x57, 0x52, 0x32}); // PWR2
+            packet.put((byte) type).put((byte) 0).putShort((short) payload.length);
+            packet.put(payload);
+            if (!outgoing.offer(packet.array())) {
+                outgoing.clear();
+                outgoing.offer(packet.array());
+            }
+        }
+
+        void setAudioMuted(boolean muted) {
+            TabletAudio playback = audio;
+            if (playback != null) playback.setMuted(muted);
+            sendControl(4, new byte[]{(byte) (muted ? 0 : 1)});
         }
 
         private void sendUnsupportedRate(Socket activeSocket) {
-            try {
-                OutputStream feedback = activeSocket.getOutputStream();
-                feedback.write(UNSUPPORTED_RATE_FEEDBACK);
-                feedback.flush();
-            } catch (IOException ignored) {
-                // The Mac may already have closed the connection.
-            }
+            outgoing.offer(UNSUPPORTED_RATE_FEEDBACK);
         }
 
         private int readFullyWithDrain(
@@ -800,6 +917,10 @@ public final class MainActivity extends Activity {
 
         void close() {
             running.set(false);
+            TabletAudio playback = audio;
+            if (playback != null) playback.close();
+            Thread outputWriter = writer;
+            if (outputWriter != null) outputWriter.interrupt();
             Socket current = socket;
             if (current != null) {
                 // SSLSocket.close() sends a TLS close_notify. Keep that network

@@ -25,7 +25,7 @@ private final class ReadyGate: @unchecked Sendable {
     }
 }
 
-private struct WirelessSocket {
+struct WirelessSocket {
     let connection: NWConnection
 
     func waitUntilReady(on queue: DispatchQueue) async throws {

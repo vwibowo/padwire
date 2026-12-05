@@ -17,6 +17,7 @@ final class FrameBroadcaster {
     private enum PacketKind {
         case configuration
         case frame
+        case audio
     }
 
     private struct PendingPacket {
@@ -33,7 +34,10 @@ final class FrameBroadcaster {
         var waitingForKeyFrame = true
         var pendingConfiguration: Data?
         var pendingFrame: Data?
+        var pendingAudio: [Data] = []
         var feedbackBuffer = Data()
+        var helloReceived = false
+        var wantsAudio = true
 
         init(connection: NWConnection, transport: Transport) {
             self.connection = connection
@@ -47,13 +51,27 @@ final class FrameBroadcaster {
     private var latestConfigurationPacket: Data?
     private let statusHandler: StatusHandler
     private let unsupportedRateHandler: () -> Void
+    private let controlHandler: (UInt8, Data) -> Void
+    private var usbToken: Data?
+    private var audioEnabled = true
 
     init(
         statusHandler: @escaping StatusHandler,
-        unsupportedRateHandler: @escaping () -> Void
+        unsupportedRateHandler: @escaping () -> Void,
+        controlHandler: @escaping (UInt8, Data) -> Void
     ) {
         self.statusHandler = statusHandler
         self.unsupportedRateHandler = unsupportedRateHandler
+        self.controlHandler = controlHandler
+    }
+
+    func setUSBToken(_ token: Data) { queue.sync { usbToken = token } }
+
+    func setAudioEnabled(_ enabled: Bool) {
+        queue.async {
+            self.audioEnabled = enabled
+            if !enabled { self.clients.values.forEach { $0.pendingAudio.removeAll() } }
+        }
     }
 
     func start(port: UInt16) throws {
@@ -85,6 +103,7 @@ final class FrameBroadcaster {
             self.clients.values.forEach { $0.connection.cancel() }
             self.clients.removeAll()
             self.latestConfigurationPacket = nil
+            self.usbToken = nil
         }
     }
 
@@ -166,22 +185,60 @@ final class FrameBroadcaster {
         }
     }
 
+    func publish(audio: Data, presentationTimeMicroseconds: UInt64) {
+        guard !audio.isEmpty, audio.count <= 32_768 else { return }
+        let packet = StreamProtocol.audioPacket(audio,
+            presentationTimeMicroseconds: presentationTimeMicroseconds)
+        queue.async {
+            guard self.audioEnabled else { return }
+            for client in self.clients.values where client.helloReceived && client.wantsAudio {
+                client.pendingAudio.append(packet)
+                if client.pendingAudio.count > 5 { client.pendingAudio.removeFirst() }
+                self.pump(client)
+            }
+        }
+    }
+
     private func accept(_ connection: NWConnection) {
+        guard let token = usbToken else { connection.cancel(); return }
+        let socket = WirelessSocket(connection: connection)
+        Task { [weak self] in
+            guard let self else { connection.cancel(); return }
+            let timeout = Task {
+                try? await Task.sleep(for: .seconds(6))
+                if !Task.isCancelled { connection.cancel() }
+            }
+            defer { timeout.cancel() }
+            do {
+                try await socket.waitUntilReady(on: self.queue)
+                let nonce = try PairCrypto.random(count: 32)
+                try await socket.send(nonce)
+                let proof = try await socket.read(32)
+                let expected = try PairCrypto.hmac(
+                    key: token, message: Data("PadWire USB 0.5".utf8) + nonce)
+                guard PairCrypto.constantTimeEqual(proof, expected) else {
+                    connection.cancel()
+                    return
+                }
+                self.queue.async { self.attachUSB(connection) }
+            } catch { connection.cancel() }
+        }
+    }
+
+    private func attachUSB(_ connection: NWConnection) {
+        guard listener != nil else { connection.cancel(); return }
         for old in Array(clients.values) where old.transport == .wireless {
+            remove(old)
+        }
+        for old in Array(clients.values) where old.transport == .usb {
             remove(old)
         }
         let client = Client(connection: connection, transport: .usb)
         clients[client.id] = client
-
         connection.stateUpdateHandler = { [weak self, weak client] state in
             guard let self, let client else { return }
             self.queue.async {
                 switch state {
-                case .ready:
-                    client.pendingConfiguration = self.latestConfigurationPacket
-                    self.pump(client)
-                    self.receiveFeedback(from: client)
-                    self.report()
                 case .failed:
                     self.remove(client)
                 case .cancelled:
@@ -191,7 +248,10 @@ final class FrameBroadcaster {
                 }
             }
         }
-        connection.start(queue: queue)
+        client.pendingConfiguration = latestConfigurationPacket
+        pump(client)
+        receiveFeedback(from: client)
+        report()
     }
 
     private func receiveFeedback(from client: Client) {
@@ -206,11 +266,33 @@ final class FrameBroadcaster {
                     client.feedbackBuffer.append(data)
                 }
                 while client.feedbackBuffer.count >= 8 {
-                    let packet = Array(client.feedbackBuffer.prefix(8))
-                    client.feedbackBuffer.removeFirst(8)
-                    if Array(packet.prefix(4)) == [0x50, 0x57, 0x52, 0x31],
-                       packet[4] == 1, client.configured {
-                        DispatchQueue.main.async { self.unsupportedRateHandler() }
+                    let magic = Array(client.feedbackBuffer.prefix(4))
+                    if magic == [0x50, 0x57, 0x52, 0x31] {
+                        let packet = Array(client.feedbackBuffer.prefix(8))
+                        client.feedbackBuffer.removeFirst(8)
+                        if packet[4] == 1, client.configured {
+                            DispatchQueue.main.async { self.unsupportedRateHandler() }
+                        }
+                        continue
+                    }
+                    guard magic == [0x50, 0x57, 0x52, 0x32] else {
+                        self.remove(client)
+                        return
+                    }
+                    let prefix = Array(client.feedbackBuffer.prefix(8))
+                    let length = Int(prefix[6]) << 8 | Int(prefix[7])
+                    guard length <= 256 else { self.remove(client); return }
+                    guard client.feedbackBuffer.count >= 8 + length else { break }
+                    let payload = Data(client.feedbackBuffer.dropFirst(8).prefix(length))
+                    client.feedbackBuffer.removeFirst(8 + length)
+                    if prefix[4] == 0, length == 0 {
+                        client.helloReceived = true
+                    } else if prefix[4] == 4, length == 1 {
+                        client.wantsAudio = payload.first == 1
+                        if !client.wantsAudio { client.pendingAudio.removeAll() }
+                    } else if client.helloReceived && (prefix[4] == 2 || prefix[4] == 3) {
+                        let type = prefix[4]
+                        DispatchQueue.main.async { self.controlHandler(type, payload) }
                     }
                 }
                 if isComplete || error != nil {
@@ -229,6 +311,8 @@ final class FrameBroadcaster {
         if let configuration = client.pendingConfiguration {
             client.pendingConfiguration = nil
             pending = PendingPacket(kind: .configuration, data: configuration)
+        } else if client.configured, !client.pendingAudio.isEmpty {
+            pending = PendingPacket(kind: .audio, data: client.pendingAudio.removeFirst())
         } else if client.configured, let frame = client.pendingFrame {
             client.pendingFrame = nil
             pending = PendingPacket(kind: .frame, data: frame)
@@ -259,6 +343,9 @@ final class FrameBroadcaster {
     private func remove(_ client: Client) {
         guard clients.removeValue(forKey: client.id) != nil else { return }
         client.connection.cancel()
+        if clients.isEmpty {
+            DispatchQueue.main.async { self.controlHandler(255, Data()) }
+        }
         report()
     }
 
@@ -283,6 +370,7 @@ private enum StreamProtocol {
     private static let magic: UInt32 = 0x44573331 // "DW31"
     private static let configurationType: UInt8 = 1
     private static let frameType: UInt8 = 2
+    private static let audioType: UInt8 = 3
     private static let keyFrameFlag: UInt8 = 1
 
     static func configurationPacket(_ configuration: H264StreamConfiguration) -> Data {
@@ -314,6 +402,12 @@ private enum StreamProtocol {
             presentationTimeMicroseconds: presentationTimeMicroseconds,
             payload: frame
         )
+    }
+
+    static func audioPacket(_ audio: Data, presentationTimeMicroseconds: UInt64) -> Data {
+        packet(type: audioType, flags: 0,
+               presentationTimeMicroseconds: presentationTimeMicroseconds,
+               payload: audio)
     }
 
     private static func packet(

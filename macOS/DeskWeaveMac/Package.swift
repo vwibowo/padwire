@@ -37,6 +37,7 @@ let package = Package(
             linkerSettings: [
                 .unsafeFlags(["-L", "Native", "-lcrypto", "-lc++"]),
                 .linkedFramework("AppKit"),
+                .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreImage"),
                 .linkedFramework("Network"),
                 .linkedFramework("ScreenCaptureKit"),
