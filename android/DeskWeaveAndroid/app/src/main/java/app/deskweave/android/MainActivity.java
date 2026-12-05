@@ -64,7 +64,6 @@ public final class MainActivity extends Activity {
 
     private SurfaceView surfaceView;
     private LinearLayout controlPanel;
-    private Button controlHandle;
     private Button audioButton;
     private FrameLayout waitingPanel;
     private TextView waitingTitle;
@@ -132,6 +131,11 @@ public final class MainActivity extends Activity {
         // MediaCodec is producing frames.
         surfaceView.setZOrderOnTop(false);
         surfaceView.getHolder().setFormat(PixelFormat.OPAQUE);
+        surfaceView.setOnClickListener(view -> {
+            if (receiver != null && waitingPanel.getVisibility() != View.VISIBLE) {
+                setControlsVisible(controlPanel.getVisibility() != View.VISIBLE);
+            }
+        });
         surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
             public void surfaceCreated(SurfaceHolder holder) {
@@ -266,6 +270,7 @@ public final class MainActivity extends Activity {
         panelBackground.setCornerRadius(dp(16));
         controlPanel.setBackground(panelBackground);
         controlPanel.setVisibility(View.INVISIBLE);
+        controlPanel.setClickable(true);
 
         statusText = new TextView(this);
         statusText.setText(R.string.connected);
@@ -300,18 +305,7 @@ public final class MainActivity extends Activity {
         );
         panelParams.setMargins(dp(20), dp(18), dp(20), 0);
         root.addView(controlPanel, panelParams);
-
-        controlHandle = new Button(this);
-        controlHandle.setText("⋮");
-        controlHandle.setContentDescription("PadWire controls");
-        controlHandle.setAllCaps(false);
-        controlHandle.setVisibility(View.INVISIBLE);
-        controlHandle.setOnClickListener(view -> controlPanel.setVisibility(
-                controlPanel.getVisibility() == View.VISIBLE ? View.INVISIBLE : View.VISIBLE));
-        FrameLayout.LayoutParams handleParams = new FrameLayout.LayoutParams(
-                dp(48), dp(48), Gravity.TOP | Gravity.START);
-        handleParams.setMargins(dp(12), dp(18), 0, 0);
-        root.addView(controlHandle, handleParams);
+        setControlsVisible(false);
 
         setContentView(root);
     }
@@ -355,9 +349,14 @@ public final class MainActivity extends Activity {
         waitingTitle.setText(title);
         waitingMessage.setText(message);
         waitingPanel.setVisibility(View.VISIBLE);
-        controlPanel.setVisibility(View.INVISIBLE);
-        controlHandle.setVisibility(View.INVISIBLE);
+        setControlsVisible(false);
         updateWifiButton();
+    }
+
+    private void setControlsVisible(boolean visible) {
+        controlPanel.setVisibility(visible ? View.VISIBLE : View.INVISIBLE);
+        surfaceView.setContentDescription(visible
+                ? "Hide PadWire controls" : "Show PadWire controls");
     }
 
     private void updateWifiButton() {
@@ -530,13 +529,7 @@ public final class MainActivity extends Activity {
         statusText.setText(configuration.width + "×" + configuration.height
                 + " · " + configuration.framesPerSecond + " fps");
         waitingPanel.setVisibility(View.INVISIBLE);
-        controlPanel.setVisibility(View.VISIBLE);
-        controlHandle.setVisibility(View.VISIBLE);
-        controlPanel.postDelayed(() -> {
-            if (receiver == source && waitingPanel.getVisibility() != View.VISIBLE) {
-                controlPanel.setVisibility(View.INVISIBLE);
-            }
-        }, 1500);
+        setControlsVisible(false);
     }
 
     private void onStatistics(Receiver source, String statistics) {

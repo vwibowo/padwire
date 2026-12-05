@@ -41,7 +41,7 @@ final class AppModel: ObservableObject {
     private let averageBitRate = 12_000_000
     private let androidPackage = "dev.local.padwire.android"
     private let androidActivity = "app.deskweave.android.MainActivity"
-    private let requiredAndroidVersion = 6
+    private let requiredAndroidVersion = 7
     private let wirelessService = WirelessService()
     private var virtualDisplay: UnsafeMutableRawPointer?
     private var broadcaster: FrameBroadcaster?

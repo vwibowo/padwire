@@ -15,7 +15,7 @@ For Wi-Fi, choose **Pair Tablet over Wi-Fi…** in the Mac menu. Open PadWire on
 
 PadWire then creates the display, prepares USB forwarding, opens the tablet app, and starts the stream. Drag a Mac window onto the new display. Use **Open Display Settings…** in the menu to arrange it. The **Refresh Rate** menu requests 120 fps by default and offers 60 fps. If the Mac or tablet cannot start at 120 fps, PadWire falls back to 60 fps. The menu shows the requested and active display rates, plus live capture and encode rates. It also offers Disconnect, Reconnect, Settings, and an opt-in Launch at Login control.
 
-The small control at the tablet's top left opens PadWire's connection and audio controls. The display surface does not send taps, pen events, or gestures to the Mac.
+Tap the tablet display to show or hide PadWire's connection and audio controls. Taps, pen events, and gestures are not sent to the Mac.
 
 **Send Audio to Tablet** mirrors Mac system audio while Mac speakers continue playing. Toggle it from the Mac menu, or mute only the tablet using its control overlay. PadWire does not capture the tablet or Mac microphone.
 
@@ -27,7 +27,7 @@ Requirements: macOS 15 or newer, Xcode Command Line Tools, Java 17, Android SDK 
 
 The Mac and tablet include the same pinned [BoringSSL](https://github.com/google/boringssl) SPAKE2 implementation. Run `ANDROID_HOME=/path/to/sdk scripts/build-crypto.sh` when changing the native library; the script checks out commit `28b35f3b3e55ea27a855a513bfe68bace2d56d66` and rebuilds the Mac and Android arm64 artifacts. The bundled binaries and BoringSSL license are in `macOS/DeskWeaveMac/Native` and `android/DeskWeaveAndroid/app/src/main/jniLibs/arm64-v8a`.
 
-Build the tablet app first from `android/DeskWeaveAndroid` with `./gradlew assembleDebug`, then copy its APK to `release/PadWire-0.5.1-debug.apk`. Use the same signing key as an earlier installation so Android accepts an in-place update.
+Build the tablet app first from `android/DeskWeaveAndroid` with `./gradlew assembleDebug`, then copy its APK to `release/PadWire-0.5.2-debug.apk`. Use the same signing key as an earlier installation so Android accepts an in-place update.
 
 Build the Mac bundle with:
 
