@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">PadWire</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="connected">Connected over USB</string>
+    <string name="retry">Retry now</string>
+    <string name="waiting_title">Waiting for your Mac</string>
+    <string name="waiting">Connect this tablet to your Mac with a USB cable. Open PadWire on the Mac to start your second display.</string>
+</resources>

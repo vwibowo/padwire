@@ -1,0 +1,10 @@
+<resources>
+    <color name="black">#000000</color>
+    <color name="screen_background">#F5F8FC</color>
+    <color name="screen_text">#13233B</color>
+    <color name="screen_muted">#43556F</color>
+    <color name="stream_overlay">#E1111B2C</color>
+    <color name="stream_text">#FFFFFF</color>
+    <color name="accent">#2C6FEB</color>
+    <color name="icon_background">#10213B</color>
+</resources>
