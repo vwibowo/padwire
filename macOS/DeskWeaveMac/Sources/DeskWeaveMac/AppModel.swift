@@ -33,9 +33,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var pairingExpiresAt: Date?
     @Published private(set) var wirelessStatus = "Wi-Fi is ready for pairing."
     @Published private(set) var hasWirelessPairing = false
-    @Published private(set) var touchEnabled = true
     @Published private(set) var audioEnabled = true
-    @Published private(set) var hasTouchPermission = false
 
     private let port: UInt16 = 5901
     private let captureWidth = 1792
@@ -43,9 +41,8 @@ final class AppModel: ObservableObject {
     private let averageBitRate = 12_000_000
     private let androidPackage = "dev.local.padwire.android"
     private let androidActivity = "app.deskweave.android.MainActivity"
-    private let requiredAndroidVersion = 5
+    private let requiredAndroidVersion = 6
     private let wirelessService = WirelessService()
-    private let inputController = TabletInputController()
     private var virtualDisplay: UnsafeMutableRawPointer?
     private var broadcaster: FrameBroadcaster?
     private var captureService: CaptureService?
@@ -67,10 +64,7 @@ final class AppModel: ObservableObject {
         selectedSerial = UserDefaults.standard.string(forKey: "PadWire.selectedDevice")
         let savedRate = UserDefaults.standard.integer(forKey: "PadWire.preferredFrameRate")
         preferredFrameRate = savedRate == 60 ? 60 : 120
-        touchEnabled = UserDefaults.standard.object(forKey: "PadWire.touchEnabled") as? Bool ?? true
         audioEnabled = UserDefaults.standard.object(forKey: "PadWire.audioEnabled") as? Bool ?? true
-        inputController.enabled = touchEnabled
-        hasTouchPermission = inputController.hasPermission
         hasWirelessPairing = wirelessService.hasPairing
         wirelessService.onCodeChanged = { [weak self] code, expiry in
             self?.pairingCode = code
@@ -88,18 +82,6 @@ final class AppModel: ObservableObject {
     }
 
     func beginWirelessPairing() { wirelessService.beginPairing() }
-
-    func setTouchEnabled(_ enabled: Bool) {
-        touchEnabled = enabled
-        inputController.enabled = enabled
-        UserDefaults.standard.set(enabled, forKey: "PadWire.touchEnabled")
-        hasTouchPermission = inputController.hasPermission
-    }
-
-    func requestTouchPermission() {
-        inputController.requestPermission()
-        hasTouchPermission = inputController.hasPermission
-    }
 
     func setAudioEnabled(_ enabled: Bool) {
         audioEnabled = enabled
@@ -226,7 +208,6 @@ final class AppModel: ObservableObject {
     }
 
     private func processDeviceList(_ output: String) async {
-        hasTouchPermission = inputController.hasPermission
         var authorized: [ConnectedDevice] = []
         var hasUnauthorized = false
         for line in output.split(whereSeparator: \.isNewline).dropFirst() {
@@ -426,7 +407,6 @@ final class AppModel: ObservableObject {
         }
         virtualDisplay = display
         let displayID = SSVVirtualDisplayID(display)
-        inputController.useDisplay(displayID)
         let broadcaster = FrameBroadcaster(
             statusHandler: { [weak self] usb, wireless in
                 self?.isTabletConnected = usb + wireless > 0
@@ -440,12 +420,6 @@ final class AppModel: ObservableObject {
             },
             unsupportedRateHandler: { [weak self] in
                 self?.decoderRejectedRate()
-            },
-            controlHandler: { [weak self] type, payload in
-                guard let self else { return }
-                if type == 2 { self.inputController.handleTouch(payload) }
-                else if type == 3 { self.inputController.handleGesture(payload) }
-                else if type == 255 { self.inputController.connectionEnded() }
             }
         )
         broadcaster.setAudioEnabled(audioEnabled)
@@ -454,7 +428,6 @@ final class AppModel: ObservableObject {
         } catch {
             SSVReleaseVirtualDisplay(display)
             virtualDisplay = nil
-            inputController.useDisplay(nil)
             status = "Could not open display stream: \(error.localizedDescription)"
             return false
         }
@@ -493,7 +466,6 @@ final class AppModel: ObservableObject {
         captureService = nil
         broadcaster?.stop()
         broadcaster = nil
-        inputController.useDisplay(nil)
         if let virtualDisplay {
             SSVReleaseVirtualDisplay(virtualDisplay)
             self.virtualDisplay = nil

@@ -51,18 +51,15 @@ final class FrameBroadcaster {
     private var latestConfigurationPacket: Data?
     private let statusHandler: StatusHandler
     private let unsupportedRateHandler: () -> Void
-    private let controlHandler: (UInt8, Data) -> Void
     private var usbToken: Data?
     private var audioEnabled = true
 
     init(
         statusHandler: @escaping StatusHandler,
-        unsupportedRateHandler: @escaping () -> Void,
-        controlHandler: @escaping (UInt8, Data) -> Void
+        unsupportedRateHandler: @escaping () -> Void
     ) {
         self.statusHandler = statusHandler
         self.unsupportedRateHandler = unsupportedRateHandler
-        self.controlHandler = controlHandler
     }
 
     func setUSBToken(_ token: Data) { queue.sync { usbToken = token } }
@@ -290,9 +287,6 @@ final class FrameBroadcaster {
                     } else if prefix[4] == 4, length == 1 {
                         client.wantsAudio = payload.first == 1
                         if !client.wantsAudio { client.pendingAudio.removeAll() }
-                    } else if client.helloReceived && (prefix[4] == 2 || prefix[4] == 3) {
-                        let type = prefix[4]
-                        DispatchQueue.main.async { self.controlHandler(type, payload) }
                     }
                 }
                 if isComplete || error != nil {
@@ -343,9 +337,6 @@ final class FrameBroadcaster {
     private func remove(_ client: Client) {
         guard clients.removeValue(forKey: client.id) != nil else { return }
         client.connection.cancel()
-        if clients.isEmpty {
-            DispatchQueue.main.async { self.controlHandler(255, Data()) }
-        }
         report()
     }
 

@@ -23,13 +23,6 @@ struct DeskWeaveApp: App {
 
             Divider()
 
-            Toggle("Tablet Touch", isOn: Binding(
-                get: { model.touchEnabled },
-                set: { model.setTouchEnabled($0) }
-            ))
-            if model.touchEnabled && !model.hasTouchPermission {
-                Button("Allow Touch Control…") { model.requestTouchPermission() }
-            }
             Toggle("Send Audio to Tablet", isOn: Binding(
                 get: { model.audioEnabled },
                 set: { model.setAudioEnabled($0) }
@@ -169,10 +162,6 @@ private struct PadWireSettingsView: View {
                 get: { model.launchAtLogin },
                 set: { model.setLaunchAtLogin($0) }
             ))
-            Toggle("Tablet Touch", isOn: Binding(
-                get: { model.touchEnabled },
-                set: { model.setTouchEnabled($0) }
-            ))
             Toggle("Send Audio to Tablet", isOn: Binding(
                 get: { model.audioEnabled },
                 set: { model.setAudioEnabled($0) }
@@ -182,7 +171,7 @@ private struct PadWireSettingsView: View {
             }
 
             Divider()
-            Text("PadWire captures its virtual display and, when enabled, mirrors Mac audio to the tablet. Touch requires Accessibility permission. Wi-Fi streaming is encrypted and limited to paired tablets.")
+            Text("PadWire captures its virtual display and, when enabled, mirrors Mac audio to the tablet. Wi-Fi streaming is encrypted and limited to paired tablets.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }

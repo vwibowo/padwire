@@ -22,7 +22,7 @@ cp "$PROJECT_DIR/Resources/PadWire.icns" "$CONTENTS_DIR/Resources/PadWire.icns"
 cp "$PROJECT_DIR/Resources/PadWireMenu.png" "$CONTENTS_DIR/Resources/PadWireMenu.png"
 cp "$PROJECT_DIR/Native/BORINGSSL-LICENSE.txt" "$CONTENTS_DIR/Resources/BORINGSSL-LICENSE.txt"
 ADB_SOURCE="${PADWIRE_ADB_PATH:-$(command -v adb || true)}"
-APK_SOURCE="${PADWIRE_APK_PATH:-$PROJECT_DIR/../../release/PadWire-0.5.0-debug.apk}"
+APK_SOURCE="${PADWIRE_APK_PATH:-$PROJECT_DIR/../../release/PadWire-0.5.1-debug.apk}"
 if [[ -z "$ADB_SOURCE" || ! -x "$ADB_SOURCE" ]]; then
     echo "Set PADWIRE_ADB_PATH to the Android SDK Platform Tools adb executable." >&2
     exit 1

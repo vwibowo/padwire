@@ -63,7 +63,6 @@ public final class MainActivity extends Activity {
     }; // "PWR1", unsupported decoder rate.
 
     private SurfaceView surfaceView;
-    private TabletTouch tabletTouch;
     private LinearLayout controlPanel;
     private Button controlHandle;
     private Button audioButton;
@@ -133,11 +132,6 @@ public final class MainActivity extends Activity {
         // MediaCodec is producing frames.
         surfaceView.setZOrderOnTop(false);
         surfaceView.getHolder().setFormat(PixelFormat.OPAQUE);
-        surfaceView.setClickable(true);
-        tabletTouch = new TabletTouch(surfaceView, (type, payload) -> {
-            Receiver current = receiver;
-            if (current != null) current.sendControl(type, payload);
-        });
         surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
             public void surfaceCreated(SurfaceHolder holder) {
@@ -531,7 +525,6 @@ public final class MainActivity extends Activity {
         }
         retryDelayMs = 500;
         currentFrameRate = configuration.framesPerSecond;
-        tabletTouch.setVideoSize(configuration.width, configuration.height);
         requestDisplayFrameRate(currentFrameRate);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         statusText.setText(configuration.width + "×" + configuration.height
@@ -557,8 +550,6 @@ public final class MainActivity extends Activity {
             return;
         }
         receiver = null;
-        tabletTouch.reset();
-        tabletTouch.setVideoSize(0, 0);
         if (!source.activeWifi) preferUSB = false;
         currentFrameRate = 0;
         requestDisplayFrameRate(0);
