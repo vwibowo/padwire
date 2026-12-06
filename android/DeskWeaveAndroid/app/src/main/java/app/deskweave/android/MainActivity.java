@@ -13,6 +13,7 @@ import android.media.MediaFormat;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
@@ -44,8 +45,12 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.List;
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -636,14 +641,23 @@ public final class MainActivity extends Activity {
 
         @Override
         public void run() {
-            H264Decoder decoder = new H264Decoder(surface);
+            H264Decoder decoder = new H264Decoder(
+                    surface,
+                    () -> sendControl(5, new byte[0]),
+                    () -> {
+                        Socket current = socket;
+                        if (current != null) {
+                            try { current.close(); } catch (IOException ignored) { }
+                        }
+                    }
+            );
             String endMessage = null;
             try (Socket activeSocket = openSocket()) {
                 socket = activeSocket;
                 if (!running.get()) throw new EOFException();
                 activeSocket.setTcpNoDelay(true);
                 activeSocket.setReceiveBufferSize(4 * 1024 * 1024);
-                activeSocket.setSoTimeout(20);
+                activeSocket.setSoTimeout(1000);
                 startWriter(activeSocket);
                 sendControl(0, new byte[0]);
                 sendControl(4, new byte[]{(byte) (tabletAudioMuted ? 0 : 1)});
@@ -664,7 +678,7 @@ public final class MainActivity extends Activity {
                     byte[] header = new byte[20];
 
                     while (running.get()) {
-                        renderedFrames += readFullyWithDrain(input, header, decoder);
+                        readFully(input, header);
                         DataInputStream packetHeader = new DataInputStream(
                                 new ByteArrayInputStream(header)
                         );
@@ -694,7 +708,7 @@ public final class MainActivity extends Activity {
                         }
 
                         byte[] payload = new byte[payloadLength];
-                        renderedFrames += readFullyWithDrain(input, payload, decoder);
+                        readFully(input, payload);
                         bytes += 20L + payloadLength;
 
                         if (packetType == PACKET_CONFIGURATION) {
@@ -726,13 +740,12 @@ public final class MainActivity extends Activity {
 
                         boolean keyFrame = (flags & FLAG_KEY_FRAME) != 0;
                         receivedFrames++;
-                        H264Decoder.DecodeResult result = decoder.queueFrame(
+                        boolean accepted = decoder.queueFrame(
                                 payload,
                                 presentationTimeMicroseconds,
                                 keyFrame
                         );
-                        renderedFrames += result.renderedFrames;
-                        if (!result.accepted) {
+                        if (!accepted) {
                             droppedFrames++;
                         }
 
@@ -740,17 +753,20 @@ public final class MainActivity extends Activity {
                         long elapsed = now - reportStartedAt;
                         if (elapsed >= 1000) {
                             double seconds = elapsed / 1000.0;
+                            renderedFrames += decoder.takeRenderedFrames();
                             int receivedFps = (int) Math.round(receivedFrames / seconds);
                             int displayFps = (int) Math.round(renderedFrames / seconds);
                             double megabits = bytes * 8.0 / seconds / 1_000_000.0;
                             String statistics = String.format(
                                     Locale.US,
-                                    "%d received • %d displayed • %.1f Mbit/s • %d dropped",
+                                    "%d received • %d decoded • %.1f Mbit/s • %d dropped • %s",
                                     receivedFps,
                                     displayFps,
                                     megabits,
-                                    droppedFrames
+                                    droppedFrames + decoder.takeDroppedFrames(),
+                                    decoder.renderLatencySummary()
                             );
+                            Log.i("PadWireLatency", statistics);
                             runOnUiThread(() -> onStatistics(this, statistics));
                             receivedFrames = 0;
                             renderedFrames = 0;
@@ -873,13 +889,11 @@ public final class MainActivity extends Activity {
             outgoing.offer(UNSUPPORTED_RATE_FEEDBACK);
         }
 
-        private int readFullyWithDrain(
+        private void readFully(
                 DataInputStream input,
-                byte[] buffer,
-                H264Decoder decoder
+                byte[] buffer
         ) throws IOException {
             int offset = 0;
-            int rendered = 0;
             while (offset < buffer.length && running.get()) {
                 try {
                     int count = input.read(buffer, offset, buffer.length - offset);
@@ -888,15 +902,12 @@ public final class MainActivity extends Activity {
                     }
                     offset += count;
                 } catch (SocketTimeoutException ignored) {
-                    // The Mac may send no more frames until the next keystroke.
-                    // Render any frame the decoder finished during that pause.
-                    rendered += decoder.drainPendingOutput();
+                    // The codec callback renders frames even while the desktop is static.
                 }
             }
             if (!running.get()) {
                 throw new EOFException();
             }
-            return rendered;
         }
 
         void close() {
@@ -922,14 +933,34 @@ public final class MainActivity extends Activity {
 
     private static final class H264Decoder {
         private static final String MIME_TYPE = MediaFormat.MIMETYPE_VIDEO_AVC;
+        private static final int MAX_PENDING_FRAMES = 2;
 
         private final Surface surface;
-        private final MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
-        private MediaCodec codec;
+        private final Runnable requestKeyFrame;
+        private final Runnable onDecoderError;
+        private final Object lock = new Object();
+        private final ArrayDeque<PendingFrame> pendingFrames = new ArrayDeque<>();
+        private final ArrayDeque<Integer> availableInputs = new ArrayDeque<>();
+        private final HashMap<Long, Long> receivedAtNanos = new HashMap<>();
+        private final HashMap<Long, Boolean> firstAfterGapByTime = new HashMap<>();
+        private final long[] firstFrameCodecMs = new long[128];
+        private final long[] firstFrameRenderCallbackMs = new long[128];
+        private final AtomicInteger renderedFrames = new AtomicInteger();
+        private final AtomicInteger droppedFrames = new AtomicInteger();
+        private volatile MediaCodec codec;
+        private HandlerThread codecThread;
+        private Handler codecHandler;
         private boolean awaitingKeyFrame = true;
+        private int codecSampleCount;
+        private int codecSampleIndex;
+        private int renderSampleCount;
+        private int renderSampleIndex;
+        private long lastRemotePresentationTimeMicroseconds;
 
-        H264Decoder(Surface surface) {
+        H264Decoder(Surface surface, Runnable requestKeyFrame, Runnable onDecoderError) {
             this.surface = surface;
+            this.requestKeyFrame = requestKeyFrame;
+            this.onDecoderError = onDecoderError;
         }
 
         boolean isConfigured() {
@@ -973,16 +1004,88 @@ public final class MainActivity extends Activity {
                 format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
             }
 
+            HandlerThread thread = new HandlerThread("PadWireVideoDecoder");
+            thread.start();
+            Handler handler = new Handler(thread.getLooper());
             MediaCodec created = MediaCodec.createByCodecName(decoderInfo.getName());
             try {
+                created.setCallback(new MediaCodec.Callback() {
+                    @Override
+                    public void onInputBufferAvailable(MediaCodec activeCodec, int index) {
+                        synchronized (lock) {
+                            if (activeCodec != codec) return;
+                            availableInputs.addLast(index);
+                            submitPendingFrames(activeCodec);
+                        }
+                    }
+
+                    @Override
+                    public void onOutputBufferAvailable(
+                            MediaCodec activeCodec, int index, MediaCodec.BufferInfo info
+                    ) {
+                        synchronized (lock) {
+                            if (activeCodec != codec) return;
+                            Long receivedAt = receivedAtNanos.get(info.presentationTimeUs);
+                            if (receivedAt != null && Boolean.TRUE.equals(
+                                    firstAfterGapByTime.get(info.presentationTimeUs))) {
+                                firstFrameCodecMs[codecSampleIndex] =
+                                        (System.nanoTime() - receivedAt) / 1_000_000;
+                                codecSampleIndex = (codecSampleIndex + 1) % firstFrameCodecMs.length;
+                                codecSampleCount = Math.min(codecSampleCount + 1,
+                                        firstFrameCodecMs.length);
+                            }
+                            activeCodec.releaseOutputBuffer(index, true);
+                            renderedFrames.incrementAndGet();
+                        }
+                    }
+
+                    @Override
+                    public void onOutputFormatChanged(MediaCodec activeCodec, MediaFormat ignored) {
+                        // Surface output follows the codec format.
+                    }
+
+                    @Override
+                    public void onError(MediaCodec activeCodec, MediaCodec.CodecException error) {
+                        Log.w("PadWire", "Video decoder failed", error);
+                        onDecoderError.run();
+                    }
+                }, handler);
                 created.configure(format, surface, null, 0);
+                codec = created;
+                codecThread = thread;
+                codecHandler = handler;
+                created.setOnFrameRenderedListener((activeCodec, pts, renderedAtNanos) -> {
+                    synchronized (lock) {
+                        Long receivedAt = receivedAtNanos.remove(pts);
+                        boolean firstAfterGap = Boolean.TRUE.equals(
+                                firstAfterGapByTime.remove(pts));
+                        if (receivedAt == null) return;
+                        // This callback may be delayed or batched. Use one Java clock
+                        // for both endpoints; some devices report a different clock
+                        // in renderedAtNanos.
+                        if (firstAfterGap) {
+                            firstFrameRenderCallbackMs[renderSampleIndex] =
+                                    (System.nanoTime() - receivedAt) / 1_000_000;
+                            renderSampleIndex =
+                                    (renderSampleIndex + 1) % firstFrameRenderCallbackMs.length;
+                            renderSampleCount = Math.min(renderSampleCount + 1,
+                                    firstFrameRenderCallbackMs.length);
+                        }
+                    }
+                }, handler);
                 created.start();
             } catch (RuntimeException error) {
+                codec = null;
+                codecThread = null;
+                codecHandler = null;
+                thread.quitSafely();
                 created.release();
                 throw error;
             }
-            codec = created;
-            awaitingKeyFrame = true;
+            String hardware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    ? Boolean.toString(decoderInfo.isHardwareAccelerated()) : "unknown";
+            Log.i("PadWireLatency", "decoder=" + created.getName()
+                    + " hardware=" + hardware);
             return created.getName();
         }
 
@@ -992,6 +1095,7 @@ public final class MainActivity extends Activity {
             android.media.MediaCodecList codecList = new android.media.MediaCodecList(
                     android.media.MediaCodecList.REGULAR_CODECS
             );
+            MediaCodecInfo fallback = null;
             for (MediaCodecInfo info : codecList.getCodecInfos()) {
                 if (info.isEncoder()) {
                     continue;
@@ -1009,13 +1113,15 @@ public final class MainActivity extends Activity {
                                         configuration.height,
                                         configuration.framesPerSecond
                                 )) {
-                            return info;
+                            if (info.getName().endsWith(".low_latency")) return info;
+                            if (fallback == null) fallback = info;
                         }
                     } catch (IllegalArgumentException ignored) {
                         // Try the next AVC decoder advertised by the device.
                     }
                 }
             }
+            if (fallback != null) return fallback;
             throw new IOException(
                     "This tablet has no H.264 decoder for "
                             + configuration.width + "×" + configuration.height
@@ -1023,83 +1129,125 @@ public final class MainActivity extends Activity {
             );
         }
 
-        DecodeResult queueFrame(
+        boolean queueFrame(
                 byte[] frame,
                 long presentationTimeMicroseconds,
                 boolean keyFrame
-        ) throws IOException {
-            MediaCodec activeCodec = codec;
-            if (activeCodec == null) {
-                return new DecodeResult(false, 0);
-            }
-
-            int rendered = drainOutput(activeCodec, 0);
-            if (awaitingKeyFrame && !keyFrame) {
-                return new DecodeResult(false, rendered);
-            }
-
-            int inputIndex = activeCodec.dequeueInputBuffer(8_000);
-            if (inputIndex < 0) {
-                awaitingKeyFrame = true;
-                return new DecodeResult(false, rendered);
-            }
-
-            ByteBuffer inputBuffer = activeCodec.getInputBuffer(inputIndex);
-            if (inputBuffer == null || inputBuffer.capacity() < frame.length) {
-                awaitingKeyFrame = true;
-                return new DecodeResult(false, rendered);
-            }
-
-            inputBuffer.clear();
-            inputBuffer.put(frame);
-            activeCodec.queueInputBuffer(
-                    inputIndex,
-                    0,
-                    frame.length,
-                    presentationTimeMicroseconds,
-                    0
-            );
-            if (keyFrame) {
-                awaitingKeyFrame = false;
-            }
-
-            // Wait briefly for the first decoded output. ScreenCaptureKit may
-            // send only one frame while the desktop is static; without this
-            // wait that frame can remain queued until the screen changes.
-            rendered += drainOutput(activeCodec, 8_000);
-            return new DecodeResult(true, rendered);
-        }
-
-        int drainPendingOutput() {
-            MediaCodec activeCodec = codec;
-            return activeCodec == null ? 0 : drainOutput(activeCodec, 0);
-        }
-
-        private int drainOutput(MediaCodec activeCodec, long firstTimeoutUs) {
-            int rendered = 0;
-            boolean firstAttempt = true;
-            while (true) {
-                int outputIndex = activeCodec.dequeueOutputBuffer(
-                        bufferInfo,
-                        firstAttempt ? firstTimeoutUs : 0
-                );
-                firstAttempt = false;
-                if (outputIndex >= 0) {
-                    activeCodec.releaseOutputBuffer(outputIndex, true);
-                    rendered++;
-                } else if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    // The Surface handles the new output format automatically.
-                } else {
-                    break;
+        ) {
+            boolean request = false;
+            synchronized (lock) {
+                if (codec == null || (awaitingKeyFrame && !keyFrame)) return false;
+                if (pendingFrames.size() >= MAX_PENDING_FRAMES) {
+                    droppedFrames.addAndGet(pendingFrames.size());
+                    pendingFrames.clear();
+                    awaitingKeyFrame = true;
+                    request = !keyFrame;
+                }
+                if (!awaitingKeyFrame || keyFrame) {
+                    if (keyFrame) awaitingKeyFrame = false;
+                    boolean firstAfterGap = lastRemotePresentationTimeMicroseconds == 0
+                            || presentationTimeMicroseconds
+                            - lastRemotePresentationTimeMicroseconds > 150_000;
+                    lastRemotePresentationTimeMicroseconds = presentationTimeMicroseconds;
+                    pendingFrames.addLast(new PendingFrame(
+                            frame, presentationTimeMicroseconds, System.nanoTime(),
+                            firstAfterGap
+                    ));
+                    Handler handler = codecHandler;
+                    if (handler != null) handler.post(() -> {
+                        synchronized (lock) {
+                            MediaCodec activeCodec = codec;
+                            if (activeCodec != null) submitPendingFrames(activeCodec);
+                        }
+                    });
                 }
             }
-            return rendered;
+            if (request) requestKeyFrame.run();
+            return !request;
+        }
+
+        private void submitPendingFrames(MediaCodec activeCodec) {
+            while (!availableInputs.isEmpty() && !pendingFrames.isEmpty()) {
+                int index = availableInputs.removeFirst();
+                PendingFrame pending = pendingFrames.removeFirst();
+                try {
+                    ByteBuffer input = activeCodec.getInputBuffer(index);
+                    if (input == null || input.capacity() < pending.data.length) {
+                        throw new IllegalStateException("Video frame exceeds decoder input buffer");
+                    }
+                    input.clear();
+                    input.put(pending.data);
+                    receivedAtNanos.put(pending.presentationTimeMicroseconds,
+                            pending.receivedAtNanos);
+                    firstAfterGapByTime.put(pending.presentationTimeMicroseconds,
+                            pending.firstAfterGap);
+                    if (receivedAtNanos.size() > 256) {
+                        receivedAtNanos.clear();
+                        firstAfterGapByTime.clear();
+                    }
+                    activeCodec.queueInputBuffer(index, 0, pending.data.length,
+                            pending.presentationTimeMicroseconds, 0);
+                } catch (RuntimeException error) {
+                    Log.w("PadWire", "Could not queue video frame", error);
+                    Handler handler = codecHandler;
+                    if (handler != null) handler.post(onDecoderError);
+                    return;
+                }
+            }
+        }
+
+        int takeRenderedFrames() {
+            return renderedFrames.getAndSet(0);
+        }
+
+        int takeDroppedFrames() {
+            return droppedFrames.getAndSet(0);
+        }
+
+        String renderLatencySummary() {
+            synchronized (lock) {
+                if (codecSampleCount == 0) {
+                    return "sparse-frame timing measuring";
+                }
+                long[] codecSamples = Arrays.copyOf(firstFrameCodecMs, codecSampleCount);
+                Arrays.sort(codecSamples);
+                long codecMedian = codecSamples[(codecSamples.length - 1) / 2];
+                long codecP95 = codecSamples[(int) Math.ceil(codecSamples.length * 0.95) - 1];
+                if (renderSampleCount == 0) {
+                    return String.format(Locale.US,
+                            "sparse receive→codec %d/%d ms p50/p95",
+                            codecMedian, codecP95);
+                }
+                long[] renderSamples = Arrays.copyOf(firstFrameRenderCallbackMs,
+                        renderSampleCount);
+                Arrays.sort(renderSamples);
+                long renderP95 = renderSamples[(int) Math.ceil(renderSamples.length * 0.95) - 1];
+                return String.format(Locale.US,
+                        "sparse receive→codec %d/%d ms p50/p95 • render callback %d ms p95",
+                        codecMedian, codecP95, renderP95);
+            }
         }
 
         void release() {
-            MediaCodec current = codec;
-            codec = null;
-            awaitingKeyFrame = true;
+            MediaCodec current;
+            HandlerThread thread;
+            synchronized (lock) {
+                current = codec;
+                codec = null;
+                thread = codecThread;
+                codecThread = null;
+                codecHandler = null;
+                pendingFrames.clear();
+                availableInputs.clear();
+                receivedAtNanos.clear();
+                firstAfterGapByTime.clear();
+                codecSampleCount = 0;
+                codecSampleIndex = 0;
+                renderSampleCount = 0;
+                renderSampleIndex = 0;
+                awaitingKeyFrame = true;
+                lastRemotePresentationTimeMicroseconds = 0;
+            }
             if (current != null) {
                 try {
                     current.stop();
@@ -1107,6 +1255,22 @@ public final class MainActivity extends Activity {
                     // The codec may already have stopped after a surface loss.
                 }
                 current.release();
+            }
+            if (thread != null) thread.quitSafely();
+        }
+
+        private static final class PendingFrame {
+            final byte[] data;
+            final long presentationTimeMicroseconds;
+            final long receivedAtNanos;
+            final boolean firstAfterGap;
+
+            PendingFrame(byte[] data, long presentationTimeMicroseconds, long receivedAtNanos,
+                         boolean firstAfterGap) {
+                this.data = data;
+                this.presentationTimeMicroseconds = presentationTimeMicroseconds;
+                this.receivedAtNanos = receivedAtNanos;
+                this.firstAfterGap = firstAfterGap;
             }
         }
 
@@ -1117,15 +1281,6 @@ public final class MainActivity extends Activity {
             return ByteBuffer.wrap(data);
         }
 
-        static final class DecodeResult {
-            final boolean accepted;
-            final int renderedFrames;
-
-            DecodeResult(boolean accepted, int renderedFrames) {
-                this.accepted = accepted;
-                this.renderedFrames = renderedFrames;
-            }
-        }
     }
 
     private static final class VideoConfiguration {

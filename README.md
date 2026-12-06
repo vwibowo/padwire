@@ -27,7 +27,7 @@ Requirements: macOS 15 or newer, Xcode Command Line Tools, Java 17, Android SDK 
 
 The Mac and tablet include the same pinned [BoringSSL](https://github.com/google/boringssl) SPAKE2 implementation. Run `ANDROID_HOME=/path/to/sdk scripts/build-crypto.sh` when changing the native library; the script checks out commit `28b35f3b3e55ea27a855a513bfe68bace2d56d66` and rebuilds the Mac and Android arm64 artifacts. The bundled binaries and BoringSSL license are in `macOS/DeskWeaveMac/Native` and `android/DeskWeaveAndroid/app/src/main/jniLibs/arm64-v8a`.
 
-Build the tablet app first from `android/DeskWeaveAndroid` with `./gradlew assembleDebug`, then copy its APK to `release/PadWire-0.5.2-debug.apk`. Use the same signing key as an earlier installation so Android accepts an in-place update.
+Build the tablet app first from `android/DeskWeaveAndroid` with `./gradlew assembleDebug`, then copy its APK to `release/PadWire-0.5.3-debug.apk`. Use the same signing key as an earlier installation so Android accepts an in-place update.
 
 Build the Mac bundle with:
 
@@ -36,6 +36,10 @@ PADWIRE_ADB_PATH=/path/to/platform-tools/adb macOS/DeskWeaveMac/build-app.sh
 ```
 
 The bundle is written to `macOS/DeskWeaveMac/dist/PadWire.app`. `PADWIRE_APK_PATH` can override the default APK path. Icon sources are in `assets/`; `scripts/generate-icons.sh` regenerates the Mac icon resources.
+
+## Latency diagnostics
+
+The Mac menu shows captured and encoded frame rates, bitrate, and H.264 encode delay. The tablet's connection overlay shows received and decoded frame rates, dropped frames, and timing for the first frame after an idle interval. That tablet timing runs from receipt to decoder output; the render callback can arrive later. Neither number includes Mac capture, USB or Wi-Fi transport, or the tablet panel's scanout. After an idle desktop change, PadWire sends one follow-up keyframe to prompt the tablet decoder to release the new image.
 
 ## Current limits
 

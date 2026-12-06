@@ -7,7 +7,8 @@ final class CaptureService: NSObject, SCStreamOutput, SCStreamDelegate {
     typealias StatisticsHandler = (
         _ capturedFramesPerSecond: Int,
         _ encodedFramesPerSecond: Int,
-        _ kilobitsPerSecond: Int
+        _ kilobitsPerSecond: Int,
+        _ encodeLatency: String
     ) -> Void
 
     private let broadcaster: FrameBroadcaster
@@ -21,12 +22,18 @@ final class CaptureService: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private var stream: SCStream?
     private var streamConfiguration: SCStreamConfiguration?
+    private var duplicateTimer: DispatchSourceTimer?
+    private var lastPixelBuffer: CVPixelBuffer?
+    private var lastCaptureNanoseconds: UInt64 = 0
+    private var duplicatesSinceCapture = 0
     private var audioEnabled = true
     private var encoder: H264Encoder?
     private var capturedSinceReport = 0
     private var encodedSinceReport = 0
     private var bytesSinceReport = 0
+    private var encodeLatencies: [Double] = []
     private var lastReport = Date()
+    private var lastCaptureTime: CMTime?
 
     init(
         broadcaster: FrameBroadcaster,
@@ -73,16 +80,19 @@ final class CaptureService: NSObject, SCStreamOutput, SCStreamDelegate {
             configurationHandler: { [weak broadcaster] configuration in
                 broadcaster?.publish(configuration: configuration)
             },
-            encodedFrameHandler: { [weak self, weak broadcaster] data, time, keyFrame in
+            encodedFrameHandler: { [weak self, weak broadcaster] data, time, keyFrame, latency in
                 broadcaster?.publish(
                     frame: data,
                     presentationTimeMicroseconds: time,
                     isKeyFrame: keyFrame
                 )
-                self?.updateStatistics(frameBytes: data.count)
+                self?.updateStatistics(frameBytes: data.count, encodeMilliseconds: latency)
             }
         )
         self.encoder = encoder
+        broadcaster.setKeyFrameRequestHandler { [weak encoder] in
+            encoder?.requestKeyFrame()
+        }
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let configuration = SCStreamConfiguration()
@@ -112,7 +122,20 @@ final class CaptureService: NSObject, SCStreamOutput, SCStreamDelegate {
             sampleHandlerQueue: outputQueue
         )
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
-        try await stream.startCapture()
+        let timer = DispatchSource.makeTimerSource(queue: outputQueue)
+        timer.schedule(deadline: .distantFuture)
+        timer.setEventHandler { [weak self] in self?.sendDuplicateIfNeeded() }
+        duplicateTimer = timer
+        timer.resume()
+        do {
+            try await stream.startCapture()
+        } catch {
+            outputQueue.sync {
+                timer.cancel()
+                duplicateTimer = nil
+            }
+            throw error
+        }
         self.stream = stream
         self.streamConfiguration = configuration
     }
@@ -130,7 +153,16 @@ final class CaptureService: NSObject, SCStreamOutput, SCStreamDelegate {
             try? await stream.stopCapture()
             self.stream = nil
         }
+        outputQueue.sync {
+            duplicateTimer?.cancel()
+            duplicateTimer = nil
+            lastPixelBuffer = nil
+            lastCaptureNanoseconds = 0
+            duplicatesSinceCapture = 0
+        }
         streamConfiguration = nil
+        lastCaptureTime = nil
+        broadcaster.setKeyFrameRequestHandler(nil)
         encoder?.invalidate()
         encoder = nil
     }
@@ -147,16 +179,56 @@ final class CaptureService: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         guard outputType == .screen, let pixelBuffer = sampleBuffer.imageBuffer else { return }
 
+        let now = DispatchTime.now().uptimeNanoseconds
+        let presentationTime = sampleBuffer.presentationTimeStamp
+        if let previous = lastCaptureTime,
+           presentationTime.isValid,
+           previous.isValid,
+           CMTimeGetSeconds(CMTimeSubtract(presentationTime, previous)) > 0.15 {
+            // Sparse desktop updates can otherwise remain inside a decoder
+            // until later P frames arrive. An IDR after an idle gap makes a
+            // typed character independently decodable.
+            encoder?.requestKeyFrame()
+        }
+        lastCaptureTime = presentationTime
+        lastCaptureNanoseconds = now
+        duplicatesSinceCapture = 0
+        lastPixelBuffer = pixelBuffer
+
         metricsQueue.async { self.capturedSinceReport += 1 }
 
         do {
             try encoder?.encode(
                 pixelBuffer,
-                presentationTimeStamp: sampleBuffer.presentationTimeStamp
+                presentationTimeStamp: CMTime(value: Int64(now), timescale: 1_000_000_000)
+            )
+            duplicateTimer?.schedule(
+                deadline: .now() + .milliseconds(22), leeway: .milliseconds(2)
             )
         } catch {
+            lastPixelBuffer = nil
             NSLog("Second Screen H.264 encode error: \(error.localizedDescription)")
         }
+    }
+
+    private func sendDuplicateIfNeeded() {
+        guard let pixelBuffer = lastPixelBuffer,
+              let encoder,
+              duplicatesSinceCapture < 1 else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now > lastCaptureNanoseconds + 20_000_000 else { return }
+        do {
+            encoder.requestKeyFrame()
+            try encoder.encode(
+                pixelBuffer,
+                presentationTimeStamp: CMTime(value: Int64(now), timescale: 1_000_000_000)
+            )
+            duplicatesSinceCapture += 1
+        } catch {
+            NSLog("PadWire duplicate frame encode error: \(error.localizedDescription)")
+            duplicatesSinceCapture = 1
+        }
+        lastPixelBuffer = nil
     }
 
     private func publishAudio(_ sampleBuffer: CMSampleBuffer) {
@@ -195,10 +267,11 @@ final class CaptureService: NSObject, SCStreamOutput, SCStreamDelegate {
         NSLog("Second Screen capture stopped: \(error.localizedDescription)")
     }
 
-    private func updateStatistics(frameBytes: Int) {
+    private func updateStatistics(frameBytes: Int, encodeMilliseconds: Double?) {
         metricsQueue.async {
             self.encodedSinceReport += 1
             self.bytesSinceReport += frameBytes
+            if let encodeMilliseconds { self.encodeLatencies.append(encodeMilliseconds) }
             self.reportStatisticsIfNeeded()
         }
     }
@@ -211,13 +284,23 @@ final class CaptureService: NSObject, SCStreamOutput, SCStreamDelegate {
         let capturedFps = Int((Double(capturedSinceReport) / elapsed).rounded())
         let encodedFps = Int((Double(encodedSinceReport) / elapsed).rounded())
         let kbps = Int((Double(bytesSinceReport * 8) / elapsed / 1_000).rounded())
+        let sortedLatencies = encodeLatencies.sorted()
+        let encodeLatency: String
+        if sortedLatencies.isEmpty {
+            encodeLatency = "encode delay measuring"
+        } else {
+            let median = Int(sortedLatencies[(sortedLatencies.count - 1) / 2].rounded())
+            let p95 = Int(sortedLatencies[Int(ceil(Double(sortedLatencies.count) * 0.95)) - 1].rounded())
+            encodeLatency = "encode \(median)/\(p95) ms p50/p95"
+        }
         capturedSinceReport = 0
         encodedSinceReport = 0
         bytesSinceReport = 0
+        encodeLatencies.removeAll(keepingCapacity: true)
         lastReport = Date()
 
         DispatchQueue.main.async {
-            self.statisticsHandler(capturedFps, encodedFps, kbps)
+            self.statisticsHandler(capturedFps, encodedFps, kbps, encodeLatency)
         }
     }
 

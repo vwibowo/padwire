@@ -53,6 +53,7 @@ final class FrameBroadcaster {
     private let unsupportedRateHandler: () -> Void
     private var usbToken: Data?
     private var audioEnabled = true
+    private var keyFrameRequestHandler: (() -> Void)?
 
     init(
         statusHandler: @escaping StatusHandler,
@@ -63,6 +64,10 @@ final class FrameBroadcaster {
     }
 
     func setUSBToken(_ token: Data) { queue.sync { usbToken = token } }
+
+    func setKeyFrameRequestHandler(_ handler: (() -> Void)?) {
+        queue.async { self.keyFrameRequestHandler = handler }
+    }
 
     func setAudioEnabled(_ enabled: Bool) {
         queue.async {
@@ -121,6 +126,7 @@ final class FrameBroadcaster {
             self.clients[client.id] = client
             client.pendingConfiguration = self.latestConfigurationPacket
             self.pump(client)
+            self.keyFrameRequestHandler?()
             self.receiveFeedback(from: client)
             self.report()
         }
@@ -161,6 +167,7 @@ final class FrameBroadcaster {
         )
 
         queue.async {
+            var needsKeyFrame = false
             for client in self.clients.values {
                 if client.pendingFrame != nil {
                     // Dropping an inter frame would break the H.264 reference
@@ -168,6 +175,7 @@ final class FrameBroadcaster {
                     // IDR frame, keeping latency bounded without corruption.
                     client.pendingFrame = nil
                     client.waitingForKeyFrame = true
+                    needsKeyFrame = true
                 }
                 if client.waitingForKeyFrame {
                     guard isKeyFrame else { continue }
@@ -179,6 +187,7 @@ final class FrameBroadcaster {
                 client.pendingFrame = packet
                 self.pump(client)
             }
+            if needsKeyFrame { self.keyFrameRequestHandler?() }
         }
     }
 
@@ -247,6 +256,7 @@ final class FrameBroadcaster {
         }
         client.pendingConfiguration = latestConfigurationPacket
         pump(client)
+        keyFrameRequestHandler?()
         receiveFeedback(from: client)
         report()
     }
@@ -287,6 +297,8 @@ final class FrameBroadcaster {
                     } else if prefix[4] == 4, length == 1 {
                         client.wantsAudio = payload.first == 1
                         if !client.wantsAudio { client.pendingAudio.removeAll() }
+                    } else if prefix[4] == 5, length == 0 {
+                        self.keyFrameRequestHandler?()
                     }
                 }
                 if isComplete || error != nil {

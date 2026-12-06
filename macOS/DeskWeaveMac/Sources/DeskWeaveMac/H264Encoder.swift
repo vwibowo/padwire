@@ -7,7 +7,8 @@ final class H264Encoder {
     typealias EncodedFrameHandler = (
         _ data: Data,
         _ presentationTimeMicroseconds: UInt64,
-        _ isKeyFrame: Bool
+        _ isKeyFrame: Bool,
+        _ encodeMilliseconds: Double?
     ) -> Void
     typealias ConfigurationHandler = (H264StreamConfiguration) -> Void
 
@@ -21,6 +22,10 @@ final class H264Encoder {
     private var lastConfiguration: H264StreamConfiguration?
     private var nalUnitHeaderLength: Int = 4
     private var fallbackFrameNumber: Int64 = 0
+    private let keyFrameLock = NSLock()
+    private var forceNextKeyFrame = false
+    private let timingLock = NSLock()
+    private var encodeStartedAt: [Int64: UInt64] = [:]
 
     init(
         width: Int,
@@ -113,19 +118,44 @@ final class H264Encoder {
         }
         fallbackFrameNumber += 1
 
+        let timestampKey = CMTimeConvertScale(
+            timeStamp, timescale: 1_000_000, method: .default
+        ).value
+        timingLock.lock()
+        if encodeStartedAt.count > 256 { encodeStartedAt.removeAll() }
+        encodeStartedAt[timestampKey] = DispatchTime.now().uptimeNanoseconds
+        timingLock.unlock()
+
+        keyFrameLock.lock()
+        let forceKeyFrame = forceNextKeyFrame
+        forceNextKeyFrame = false
+        keyFrameLock.unlock()
+
         var infoFlags = VTEncodeInfoFlags()
         let status = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: timeStamp,
             duration: CMTime(value: 1, timescale: framesPerSecond),
-            frameProperties: nil,
+            frameProperties: forceKeyFrame
+                ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+                : nil,
             sourceFrameRefcon: nil,
             infoFlagsOut: &infoFlags
         )
         guard status == noErr else {
+            timingLock.lock()
+            encodeStartedAt.removeValue(forKey: timestampKey)
+            timingLock.unlock()
+            if forceKeyFrame { requestKeyFrame() }
             throw EncoderError.cannotEncode(status)
         }
+    }
+
+    func requestKeyFrame() {
+        keyFrameLock.lock()
+        forceNextKeyFrame = true
+        keyFrameLock.unlock()
     }
 
     func invalidate() {
@@ -193,7 +223,13 @@ final class H264Encoder {
             microseconds = 0
         }
 
-        encodedFrameHandler(annexB, microseconds, isKeyFrame)
+        timingLock.lock()
+        let startedAt = encodeStartedAt.removeValue(forKey: Int64(microseconds))
+        timingLock.unlock()
+        let encodeMilliseconds = startedAt.map {
+            Double(DispatchTime.now().uptimeNanoseconds - $0) / 1_000_000
+        }
+        encodedFrameHandler(annexB, microseconds, isKeyFrame, encodeMilliseconds)
     }
 
     private func publishConfigurationIfNeeded(from sampleBuffer: CMSampleBuffer) {

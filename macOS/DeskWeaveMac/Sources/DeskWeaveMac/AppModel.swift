@@ -433,8 +433,8 @@ final class AppModel: ObservableObject {
         }
         self.broadcaster = broadcaster
         let captureService = CaptureService(broadcaster: broadcaster, audioEnabled: audioEnabled) {
-            [weak self] captured, encoded, kbps in
-            self?.statistics = "\(captured) captured · \(encoded) encoded fps · \(kbps) kbit/s"
+            [weak self] captured, encoded, kbps, encodeLatency in
+            self?.statistics = "\(captured) captured · \(encoded) encoded fps · \(kbps) kbit/s · \(encodeLatency)"
         }
         self.captureService = captureService
         isRunning = true
